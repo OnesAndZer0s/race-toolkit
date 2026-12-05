@@ -314,7 +314,14 @@ class GATTBumbleChecker(BumbleTransport):
 
         self.client = Peer(self.connection).gatt_client
 
-        await self.client.discover_services()
+        try:
+            await self.client.discover_services()
+        except asyncio.CancelledError:
+            logging.warning("GATT service discovery was cancelled.")
+            return False
+        except Exception as e:
+            logging.warning(f"Failed to discover GATT services ({e}).")
+            return False
 
         logging.info(
             f"Found {len(self.client.services)} services. Checking for RACE UUIDs"
