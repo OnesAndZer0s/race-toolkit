@@ -55,6 +55,18 @@ class RacePacket:
         return cls(header, payload)
 
 
+def _unpack_packet_payload(data: bytes):
+    header = RaceHeader.unpack(data)
+    if header.length < 2:
+        raise ValueError("RACE packet length is shorter than its command ID")
+
+    payload_length = header.length - 2
+    payload = data[RaceHeader.SIZE : RaceHeader.SIZE + payload_length]
+    if len(payload) != payload_length:
+        raise ValueError("Data too short for declared RACE packet length")
+    return header, payload
+
+
 class ReadFlashPage(RacePacket):
     """Represents a RACE message that reads a flash page."""
 
@@ -514,3 +526,298 @@ class ReadAddressResponse(RacePacket):
             cls.PREAMBLE_FORMAT, payload[: cls.PREAMBLE_SIZE]
         )
         return cls(header, return_code, page_address, page_data)
+
+class ReadNVKey(RacePacket):
+    """Request an NV key by ID and value length."""
+
+    def __init__(self, nv_id: int, length: int):
+        race_header = RaceHeader(
+            head=0x05,
+            type_=RaceType.CMD_EXPECTS_RESPONSE,
+            id_=RaceId.RACE_NVKEY_READFULLKEY,
+        )
+        payload = struct.pack("<HH", nv_id, length)
+        super().__init__(race_header, payload)
+
+
+class ReadNVKeyResponse(RacePacket):
+    """Response containing an NV key value."""
+
+    def __init__(self, header: RaceHeader, value: bytes):
+        self.value = value
+        payload = struct.pack("<H", len(value)) + value
+        super().__init__(header, payload)
+
+    @classmethod
+    def unpack(cls, data: bytes):
+        header, payload = _unpack_packet_payload(data)
+        if len(payload) < 2:
+            raise ValueError("Data too short for NV key response length")
+
+        value_length = struct.unpack("<H", payload[:2])[0]
+        value = payload[2:]
+        if len(value) != value_length:
+            raise ValueError(
+                f"NV key response declares {value_length} value bytes, got {len(value)}"
+            )
+        return cls(header, value)
+
+
+class WriteNVKey(RacePacket):
+    """Write an NV key value."""
+
+    def __init__(self, nv_id: int, value: bytes):
+        race_header = RaceHeader(
+            head=0x05,
+            type_=RaceType.CMD_EXPECTS_RESPONSE,
+            id_=RaceId.RACE_NVKEY_WRITEFULLKEY,
+        )
+        super().__init__(race_header, struct.pack("<H", nv_id) + value)
+
+
+class WriteNVKeyResponse(ReturnCodeResponse):
+    """Response to an NV key write."""
+
+
+class ANCCommand(RacePacket):
+    """Base packet for commands using the DSP realtime ANC command ID."""
+
+    PAYLOAD_ID: int
+
+    def __init__(self, payload: bytes = b""):
+        race_header = RaceHeader(
+            head=0x05,
+            type_=RaceType.CMD_EXPECTS_RESPONSE,
+            id_=RaceId.RACE_DSPREALTIME_ANC,
+        )
+        super().__init__(race_header, b"\x00" + bytes([self.PAYLOAD_ID]) + payload)
+
+
+class ANCOn(ANCCommand):
+    """Enable ANC with the requested filter, mode, and sync mode."""
+
+    PAYLOAD_ID = 0x0A
+
+    def __init__(
+        self, filter_coefficient_index: int, anc_mode: int, sync_mode: int = 0
+    ):
+        if filter_coefficient_index not in (*range(0x01, 0x05), *range(0x09, 0x0C)):
+            raise ValueError(
+                "ANC filter coefficient index must be 0x01-0x04 or 0x09-0x0B"
+            )
+        if anc_mode not in (0x00, 0x01, 0x02, 0x04):
+            raise ValueError("ANC mode must be 0x00, 0x01, 0x02, or 0x04")
+        if sync_mode not in (0x00, 0x01, 0x02):
+            raise ValueError("ANC sync mode must be 0x00, 0x01, or 0x02")
+        super().__init__(bytes([filter_coefficient_index, anc_mode, sync_mode]))
+
+
+class ANCOff(ANCCommand):
+    """Disable ANC for the requested sync mode."""
+
+    PAYLOAD_ID = 0x0B
+
+    def __init__(self, sync_mode: int = 0):
+        if sync_mode not in (0x00, 0x01, 0x02):
+            raise ValueError("ANC sync mode must be 0x00, 0x01, or 0x02")
+        super().__init__(bytes([sync_mode]))
+
+
+class SetANCGain(ANCCommand):
+    """Set four 0.01-dB ANC gain indices (left FF/FB, right FF/FB)."""
+
+    PAYLOAD_ID = 0x0C
+
+    def __init__(
+        self, gain_ff_l: int, gain_fb_l: int, gain_ff_r: int, gain_fb_r: int
+    ):
+        super().__init__(struct.pack("<4h", gain_ff_l, gain_fb_l, gain_ff_r, gain_fb_r))
+
+
+class ReadANCGain(ANCCommand):
+    """Read the ANC gains stored in NvKey."""
+
+    PAYLOAD_ID = 0x0D
+
+
+class WriteANCGainToNVKey(ANCCommand):
+    """Write four 0.01-dB ANC gain indices to NvKey."""
+
+    PAYLOAD_ID = 0x0E
+
+    def __init__(
+        self, gain_ff_l: int, gain_fb_l: int, gain_ff_r: int, gain_fb_r: int
+    ):
+        super().__init__(struct.pack("<4h", gain_ff_l, gain_fb_l, gain_ff_r, gain_fb_r))
+
+
+class GetANCHybridCapability(ANCCommand):
+    """Query whether hybrid ANC is supported."""
+
+    PAYLOAD_ID = 0x16
+
+
+class EnterANCMPMode(ANCCommand):
+    """Enter ANC mass-production mode."""
+
+    PAYLOAD_ID = 0x10
+
+
+class ANCResponse(RacePacket):
+    """Response adapter shared by ANC commands."""
+
+    PAYLOAD_ID: int | None = None
+
+    def __init__(
+        self, header: RaceHeader, return_code: int, payload_id: int, data: bytes
+    ):
+        self.return_code = return_code
+        self.payload_id = payload_id
+        self.data = data
+        super().__init__(header, bytes([return_code, payload_id]) + data)
+
+    @classmethod
+    def unpack(cls, data: bytes):
+        header, payload = _unpack_packet_payload(data)
+        if len(payload) < 2:
+            raise ValueError("Data too short for ANC response")
+
+        return_code, payload_id = payload[:2]
+        if cls.PAYLOAD_ID is not None and payload_id != cls.PAYLOAD_ID:
+            raise ValueError(
+                f"Expected ANC payload ID {cls.PAYLOAD_ID:#04x}, got {payload_id:#04x}"
+            )
+        return cls(header, return_code, payload_id, payload[2:])
+
+    @property
+    def gain_indices(self):
+        if len(self.data) != 8:
+            raise ValueError("ANC gain response must contain four 16-bit values")
+        return struct.unpack("<4h", self.data)
+
+
+class ANCOnResponse(ANCResponse):
+    """Response to an ANC-on command."""
+
+    PAYLOAD_ID = ANCOn.PAYLOAD_ID
+
+
+class ANCOffResponse(ANCResponse):
+    """Response to an ANC-off command."""
+
+    PAYLOAD_ID = ANCOff.PAYLOAD_ID
+
+
+class SetANCGainResponse(ANCResponse):
+    """Response to an ANC gain-setting command."""
+
+    PAYLOAD_ID = SetANCGain.PAYLOAD_ID
+
+
+class ReadANCGainResponse(ANCResponse):
+    """Response to an ANC gain-read command."""
+
+    PAYLOAD_ID = ReadANCGain.PAYLOAD_ID
+
+
+class WriteANCGainToNVKeyResponse(ANCResponse):
+    """Response to an ANC gain NvKey-write command."""
+
+    PAYLOAD_ID = WriteANCGainToNVKey.PAYLOAD_ID
+
+
+class GetANCHybridCapabilityResponse(ANCResponse):
+    """Response to an ANC hybrid-capability query."""
+
+    PAYLOAD_ID = GetANCHybridCapability.PAYLOAD_ID
+
+    @property
+    def supported(self):
+        if len(self.data) != 1:
+            raise ValueError("ANC hybrid-capability response must contain one byte")
+        return self.data[0] == 0x01
+
+
+class EnterANCMPModeResponse(ANCResponse):
+    """Response to an ANC mass-production-mode command."""
+
+    PAYLOAD_ID = EnterANCMPMode.PAYLOAD_ID
+
+
+class BluetoothRFTestCommand(RacePacket):
+    """Base packet for Bluetooth RF-test AT commands."""
+
+    AT_COMMAND: bytes
+
+    def __init__(self):
+        race_header = RaceHeader(
+            head=0x05,
+            type_=RaceType.CMD_EXPECTS_RESPONSE,
+            id_=RaceId.RACE_AT_COMMAND,
+        )
+        super().__init__(race_header, self.AT_COMMAND)
+
+
+class ATCommand(BluetoothRFTestCommand):
+    """Send a single ASCII AT command through the RACE AT-command ID."""
+
+    def __init__(self, command: str):
+        try:
+            command_bytes = command.encode("ascii")
+        except UnicodeEncodeError as error:
+            raise ValueError("AT command must contain only ASCII characters") from error
+
+        if not command_bytes.startswith(b"AT"):
+            raise ValueError("AT command must start with 'AT'")
+        if command_bytes.endswith(b"\r\n"):
+            command_bytes = command_bytes[:-2]
+        if b"\r" in command_bytes or b"\n" in command_bytes:
+            raise ValueError("AT command must be a single line")
+
+        self.AT_COMMAND = command_bytes + b"\r\n"
+        super().__init__()
+
+
+class RFTestStandby(BluetoothRFTestCommand):
+    """Place the Bluetooth stack in standby before selecting an RF-test mode."""
+
+    AT_COMMAND = b"AT+BTCMIT=BT_STANDBY\r\n"
+
+
+class EnterBluetooth30DUT(BluetoothRFTestCommand):
+    """Enter Bluetooth 3.0 DUT mode after sending RFTestStandby."""
+
+    AT_COMMAND = b"AT+EBTER=SET_DUT_ONLY\r\n"
+
+
+class EnterBluetooth40DTM(BluetoothRFTestCommand):
+    """Enter Bluetooth 4.0 DTM after sending RFTestStandby."""
+
+    AT_COMMAND = b"AT+EBTER=0\r\n"
+
+
+class PowerOff(RacePacket):
+    """Request that the device power off."""
+
+    def __init__(self):
+        race_header = RaceHeader(
+            head=0x05,
+            type_=RaceType.CMD_EXPECTS_RESPONSE,
+            id_=RaceId.RACE_SYSTEM_PMUOFF_MODE,
+        )
+        super().__init__(race_header, b"\x01")
+
+
+class PowerOffResponse(ReturnCodeResponse):
+    """Response to a power-off command."""
+
+    @classmethod
+    def unpack(cls, data: bytes):
+        header, payload = _unpack_packet_payload(data)
+        if header.type != RaceType.RESPONSE:
+            raise ValueError("Unexpected packet type for power-off response")
+        if header.id != RaceId.RACE_SYSTEM_PMUOFF_MODE:
+            raise ValueError("Unexpected command ID for power-off response")
+        if len(payload) != cls.PREAMBLE_SIZE:
+            raise ValueError("Power-off response must contain one status byte")
+        return cls(header, payload[0])

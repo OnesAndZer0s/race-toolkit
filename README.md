@@ -265,6 +265,66 @@ Notes:
 
 ---
 
+### `packet`
+
+Send a predefined RACE packet. Responses are printed as a hex dump unless `--outfile` is specified.
+
+Power off the device:
+
+```bash
+python race_toolkit.py [global options] packet --id RACE_SYSTEM_PMUOFF_MODE
+```
+
+Read or write an NV key (IDs and lengths are hexadecimal; quote multi-byte NV values):
+
+```bash
+python race_toolkit.py [global options] packet --id RACE_NVKEY_READFULLKEY --nv-id F500 --length 28
+python race_toolkit.py [global options] packet --id RACE_NVKEY_WRITEFULLKEY --nv-id 3A00 --nv-value "00 ff"
+```
+
+ANC commands are selected by action. For gain commands, the four signed gain indices are in 0.01 dB units:
+
+```bash
+python race_toolkit.py [global options] packet --id ANC_ON --filter-index 0x01 --anc-mode 0x00
+python race_toolkit.py [global options] packet --id ANC_OFF
+python race_toolkit.py [global options] packet --id ANC_READ_GAIN
+python race_toolkit.py [global options] packet --id ANC_SET_GAIN --gain-ff-l 600 --gain-fb-l -100 --gain-ff-r 600 --gain-fb-r -100
+python race_toolkit.py [global options] packet --id ANC_WRITE_GAIN --gain-ff-l 600 --gain-fb-l -100 --gain-ff-r 600 --gain-fb-r -100
+python race_toolkit.py [global options] packet --id ANC_HYBRID_CAPABILITY
+python race_toolkit.py [global options] packet --id ANC_ENTER_MP_MODE
+```
+
+`ANC_ON` and `ANC_OFF` also accept `--sync-mode` (`0`, `1`, or `2`). Power-off and NV-key writes change device state; use them only on devices you are authorized to manage.
+
+Enter Bluetooth RF-test modes (each command sends the required standby AT command first):
+
+```bash
+python race_toolkit.py [global options] packet --id BT_3_0_DUT
+python race_toolkit.py [global options] packet --id BT_4_0_DTM
+```
+
+These RF-test AT commands do not define a RACE response, so the tool sends them without waiting for one.
+
+Send a single custom ASCII AT command through RACE command ID `0x0F92` with `RACE_AT_COMMAND`. The tool appends the required CRLF terminator:
+
+```bash
+python race_toolkit.py [global options] packet --id RACE_AT_COMMAND --at-command "AT+EBTER=SET_DUT_ONLY"
+```
+
+Custom AT commands are sent without waiting for a response.
+
+---
+
+### `command-book`
+
+List command names and fixed or dynamic request IDs from a Command Book XML file. This reads the XML locally and does not connect to a device:
+
+```bash
+python race_toolkit.py command-book list --file /path/to/command_dut.xml
+```
+
+---
+
 ### `mediainfo`
 
 Dump metadata about the currently playing media.

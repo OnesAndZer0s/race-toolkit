@@ -6,6 +6,8 @@ from bumble.colors import color
 
 from librace.commands import (
     command_bdaddr,
+    command_book_list,
+    command_book_send,
     command_buildversion,
     command_check,
     command_dump_partition,
@@ -50,6 +52,14 @@ async def main():
 
     if args.command == "check":
         await command_check(args)
+
+    elif args.command == "command-book" and args.command_book_action == "list":
+        try:
+            command_book_list(args.file)
+        except ValueError as exc:
+            logging.error("%s", exc)
+            raise SystemExit(2) from exc
+
     else:
         try:
             transport = init_transport(args)
@@ -65,7 +75,7 @@ async def main():
             elif args.command == "raw":
                 await command_raw(r, args.id, args.outfile)
             elif args.command == "packet":
-                await command_packet(r, args.id, args.outfile)
+                await command_packet(r, args)
             elif args.command == "flash":
                 await command_flash(
                     r, args.address, args.size, args.outfile, args.debug
@@ -86,6 +96,20 @@ async def main():
                 await command_fota(
                     r, args.fota_file, args.dont_reflash, args.chunks_per_write
                 )
+                
+            elif args.command == "command-book":
+                try:
+                    await command_book_send(
+                        r,
+                        args.file,
+                        args.command_name,
+                        args.field,
+                        args.outfile,
+                    )
+                except (ValueError, TimeoutError) as exc:
+                    logging.error("%s", exc)
+                    raise SystemExit(2) from exc
+
         finally:
             await r.close()
 

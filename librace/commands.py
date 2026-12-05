@@ -3,6 +3,7 @@ import struct
 import logging
 import asyncio
 import argparse
+import xml.etree.ElementTree as ET
 
 from dataclasses import dataclass
 from enum import Enum, auto
@@ -14,11 +15,26 @@ from bumble.colors import color
 from librace.constants import RaceType
 from librace.fota import FOTAUpdater
 from librace.packets import (
+    ANCOff,
+    ANCOn,
+    ATCommand,
+    EnterBluetooth30DUT,
+    EnterBluetooth40DTM,
+    EnterANCMPMode,
+    GetANCHybridCapability,
+    GetLinkKey,
     GetLinkKeyResponse,
+    GetSDKInfo,
+    PowerOff,
+    PowerOffResponse,
     RaceHeader,
     RacePacket,
-    GetLinkKey,
-    GetSDKInfo,
+    ReadANCGain,
+    ReadNVKey,
+    RFTestStandby,
+    SetANCGain,
+    WriteANCGainToNVKey,
+    WriteNVKey,
     BuildVersion,
     GetEDRAddress,
     GetEDRAddressResponse,
@@ -42,7 +58,43 @@ PACKET_COMMANDS = {
     "RACE_READ_SDK_VERSION": GetSDKInfo,
     "RACE_GET_BD_ADDRESS": GetEDRAddress,
     "RACE_GET_BUILD_VERSION": BuildVersion,
+    "RACE_SYSTEM_PMUOFF_MODE": PowerOff,
+    "RACE_NVKEY_READFULLKEY": ReadNVKey,
+    "RACE_NVKEY_WRITEFULLKEY": WriteNVKey,
+    "ANC_ON": ANCOn,
+    "ANC_OFF": ANCOff,
+    "ANC_SET_GAIN": SetANCGain,
+    "ANC_READ_GAIN": ReadANCGain,
+    "ANC_WRITE_GAIN": WriteANCGainToNVKey,
+    "ANC_HYBRID_CAPABILITY": GetANCHybridCapability,
+    "ANC_ENTER_MP_MODE": EnterANCMPMode,
+    "RACE_AT_COMMAND": ATCommand,
+    "BT_3_0_DUT": EnterBluetooth30DUT,
+    "BT_4_0_DTM": EnterBluetooth40DTM,
 }
+
+PACKET_REQUIRED_ARGUMENTS = {
+    "RACE_NVKEY_READFULLKEY": ("nv_id", "length"),
+    "RACE_NVKEY_WRITEFULLKEY": ("nv_id", "nv_value"),
+    "ANC_ON": ("filter_index", "anc_mode"),
+    "ANC_SET_GAIN": ("gain_ff_l", "gain_fb_l", "gain_ff_r", "gain_fb_r"),
+    "ANC_WRITE_GAIN": ("gain_ff_l", "gain_fb_l", "gain_ff_r", "gain_fb_r"),
+    "RACE_AT_COMMAND": ("at_command",),
+}
+
+
+def _parse_hex_u16(value: str) -> int:
+    parsed = int(value, 16)
+    if not 0 <= parsed <= 0xFFFF:
+        raise argparse.ArgumentTypeError("value must fit in an unsigned 16-bit field")
+    return parsed
+
+
+def _parse_gain_index(value: str) -> int:
+    parsed = int(value, 0)
+    if not -0x8000 <= parsed <= 0x7FFF:
+        raise argparse.ArgumentTypeError("gain index must fit in a signed 16-bit field")
+    return parsed
 
 
 def parse_args():
@@ -149,14 +201,111 @@ def parse_args():
     )
 
     packet_parser = subparsers.add_parser(
-        "packet", help="Send a predefined informational RACE request"
+        "packet", help="Send a predefined RACE packet"
     )
     packet_parser.add_argument(
         "--id",
         choices=PACKET_COMMANDS,
         required=True,
-        help="Predefined informational command ID",
+        help="Predefined packet command",
     )
+    packet_parser.add_argument(
+        "--nv-id",
+        type=_parse_hex_u16,
+        help="NV key ID (hexadecimal)",
+    )
+    packet_parser.add_argument(
+        "--length",
+        type=_parse_hex_u16,
+        help="Number of NV key bytes to read (hexadecimal)",
+    )
+    packet_parser.add_argument(
+        "--nv-value",
+        type=bytes.fromhex,
+        help="NV key value to write, as space-separated hex bytes",
+    )
+    packet_parser.add_argument(
+        "--at-command",
+        help="Single ASCII AT command to send (CRLF is added automatically)",
+    )
+    packet_parser.add_argument(
+        "--filter-index",
+        type=lambda value: int(value, 0),
+        choices=(*range(0x01, 0x05), *range(0x09, 0x0C)),
+        help="ANC filter coefficient index (for example 0x01)",
+    )
+    packet_parser.add_argument(
+        "--anc-mode",
+        type=lambda value: int(value, 0),
+        choices=(0x00, 0x01, 0x02, 0x04),
+        help="ANC mode (0x00 hybrid, 0x01 FF, 0x02 FB, 0x04 AiroThru)",
+    )
+    packet_parser.add_argument(
+        "--sync-mode",
+        type=lambda value: int(value, 0),
+        choices=(0x00, 0x01, 0x02),
+        default=0,
+        help="ANC sync mode (0, 1, or 2; default: 0)",
+    )
+    packet_parser.add_argument(
+        "--gain-ff-l",
+        type=_parse_gain_index,
+        help="Left feed-forward ANC gain index (signed, in 0.01 dB units)",
+    )
+    packet_parser.add_argument(
+        "--gain-fb-l",
+        type=_parse_gain_index,
+        help="Left feed-back ANC gain index (signed, in 0.01 dB units)",
+    )
+    packet_parser.add_argument(
+        "--gain-ff-r",
+        type=_parse_gain_index,
+        help="Right feed-forward ANC gain index (signed, in 0.01 dB units)",
+    )
+    packet_parser.add_argument(
+        "--gain-fb-r",
+        type=_parse_gain_index,
+        help="Right feed-back ANC gain index (signed, in 0.01 dB units)",
+    )
+
+    command_book_parser = subparsers.add_parser(
+        "command-book", help="Inspect a RACE Command Book XML file"
+    )
+    command_book_subparsers = command_book_parser.add_subparsers(
+        dest="command_book_action", required=True
+    )
+    command_book_list_parser = command_book_subparsers.add_parser(
+        "list", help="List command names and their request IDs"
+    )
+    command_book_list_parser.add_argument(
+        "--file", required=True, help="Path to command_dut.xml"
+    )
+    
+
+    command_book_send_parser = command_book_subparsers.add_parser(
+        "send",
+        help="Build and send a command defined in a RACE Command Book XML file",
+    )
+    command_book_send_parser.add_argument(
+        "--file",
+        required=True,
+        help="Path to command_dut.xml",
+    )
+    command_book_send_parser.add_argument(
+        "--command",
+        dest="command_name",
+        required=True,
+        help="XML command name, for example RACE_READ_SFR",
+    )
+    command_book_send_parser.add_argument(
+        "--field",
+        action="append",
+        default=[],
+        metavar="NAME=VALUE",
+        help="Set a request field; may be specified multiple times",
+    )
+
+
 
     subparsers.add_parser(
         "dump-partition", help="Interactively choose and dump a partition"
@@ -177,7 +326,562 @@ def parse_args():
         help="How many chunks should be written in one flash write. Experiments show 3 works best. Larger numbers might not be possible.",
     )
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.command == "packet":
+        missing = [
+            f"--{name.replace('_', '-')}"
+            for name in PACKET_REQUIRED_ARGUMENTS.get(args.id, ())
+            if getattr(args, name) is None
+        ]
+        if missing:
+            parser.error(f"{args.id} requires {', '.join(missing)}")
+    return args
+
+
+def command_book_list(path: str) -> None:
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ValueError(f"Unable to read Command Book XML: {exc}") from exc
+
+    if root.tag != "CommandBook":
+        raise ValueError(f"Expected a CommandBook root element, got {root.tag!r}")
+
+    print(f"{'COMMAND':<48}REQUEST ID")
+    for command in root:
+        request = command.find("RequestFormat")
+        request_ids = (
+            [
+                f"{field.tag}={field.get('value', '<dynamic>')}"
+                for field in request
+                if field.tag in ("race_id", "packet_id")
+            ]
+            if request is not None
+            else []
+        )
+        print(f"{command.tag:<48}{', '.join(request_ids) or '-'}")
+
+
+def _load_command_book(path: str) -> ET.Element:
+    try:
+        root = ET.parse(path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ValueError(f"Unable to read Command Book XML: {exc}") from exc
+
+    if root.tag != "CommandBook":
+        raise ValueError(f"Expected a CommandBook root element, got {root.tag!r}")
+
+    return root
+
+
+def _parse_command_book_fields(field_args: list[str]) -> dict[str, str]:
+    fields = {}
+
+    for item in field_args:
+        if "=" not in item:
+            raise ValueError(
+                f"Invalid field {item!r}; expected NAME=VALUE"
+            )
+
+        name, value = item.split("=", 1)
+        name = name.strip()
+
+        if not name:
+            raise ValueError(f"Invalid field specification: {item!r}")
+
+        if name in fields:
+            raise ValueError(f"Field {name!r} was specified more than once")
+
+        fields[name] = value.strip()
+
+    return fields
+
+
+def _parse_xml_integer(value: str) -> int:
+    try:
+        return int(value, 0)
+    except ValueError:
+        # Also accept decimal values with leading zeroes.
+        return int(value, 10)
+
+
+def _serialize_command_book_field(
+    field: ET.Element,
+    overrides: dict[str, str],
+    endian: str,
+) -> bytes:
+    name = field.tag
+    field_type = field.get("type")
+    raw_value = overrides.pop(name, field.get("value"))
+
+    if raw_value is None:
+        raise ValueError(
+            f"Missing value for field {name!r}; "
+            f"specify it with --field {name}=VALUE"
+        )
+
+    if field_type == "uint8_array":
+        try:
+            # Array values are supplied as space-separated hexadecimal bytes.
+            data = bytes.fromhex(raw_value)
+        except ValueError as exc:
+            raise ValueError(
+                f"Invalid hexadecimal byte array for {name!r}: {raw_value!r}"
+            ) from exc
+
+        array_length = field.get("array_length", "*")
+        if array_length != "*":
+            expected_length = int(array_length)
+            if len(data) != expected_length:
+                raise ValueError(
+                    f"Field {name!r} requires {expected_length} bytes, "
+                    f"got {len(data)}"
+                )
+
+        return data
+
+    formats = {
+        "uint8": ("B", 8, False),
+        "uint16": ("H", 16, False),
+        "uint32": ("I", 32, False),
+        "int16": ("h", 16, True),
+        "int32": ("i", 32, True),
+    }
+
+    if field_type not in formats:
+        raise ValueError(
+            f"Unsupported XML field type {field_type!r} for {name!r}"
+        )
+
+    if raw_value.startswith("__"):
+        raise ValueError(
+            f"Unsupported XML special value {raw_value!r} for field {name!r}"
+        )
+
+    fmt, bits, signed = formats[field_type]
+    value = _parse_xml_integer(raw_value)
+
+    minimum = -(1 << (bits - 1)) if signed else 0
+    maximum = (1 << (bits - 1)) - 1 if signed else (1 << bits) - 1
+
+    if not minimum <= value <= maximum:
+        raise ValueError(
+            f"Value {value} does not fit in {field_type} field {name!r}"
+        )
+
+    prefix = "<" if endian == "LE" else ">"
+    try:
+        return struct.pack(prefix + fmt, value)
+    except struct.error as exc:
+        raise ValueError(f"Unable to serialize field {name!r}: {exc}") from exc
+
+
+def _build_command_book_packet(
+    command: ET.Element,
+    field_args: list[str],
+) -> tuple[RacePacket, bool]:
+    request = command.find("RequestFormat")
+
+    if request is None or len(request) == 0:
+        raise ValueError(
+            f"{command.tag} does not define a RequestFormat"
+        )
+
+    overrides = _parse_command_book_fields(field_args)
+
+    # Resolve the header fields. Some XML entries use packet_chan/packet_type
+    # instead of packet_type/race_type.
+    values = {
+        field.tag: field.get("value")
+        for field in request
+        if field.get("value") is not None
+    }
+
+    def header_value(name: str, fallback: str | None = None) -> int:
+        raw = values.get(name)
+
+        if raw is None and fallback is not None:
+            raw = values.get(fallback)
+
+        if raw is None:
+            raise ValueError(
+                f"{command.tag} is missing the RACE header field {name!r}"
+            )
+
+        return _parse_xml_integer(raw)
+
+    if "packet_chan" in values:
+        head = header_value("packet_chan")
+        race_type = header_value("race_type", "packet_type")
+    else:
+        head = header_value("packet_type")
+        race_type = header_value("race_type")
+
+    command_id_field = "race_id" if "race_id" in values else "packet_id"
+    command_id = header_value(command_id_field)
+
+    # These fields are represented in RaceHeader, not in RacePacket.payload.
+    header_fields = {
+        "packet_chan",
+        "packet_type",
+        "race_type",
+        "packet_len",
+        "race_id",
+        "packet_id",
+    }
+
+    endian = command.get("endian", "LE").upper()
+    if endian not in ("LE", "BE"):
+        raise ValueError(
+            f"Unsupported byte order {endian!r} in {command.tag}"
+        )
+
+    payload = bytearray()
+
+    for field in request:
+        if field.tag in header_fields:
+            # Header fields are supplied to RaceHeader below.
+            continue
+
+        payload.extend(
+            _serialize_command_book_field(field, overrides, endian)
+        )
+
+    if overrides:
+        unknown = ", ".join(sorted(overrides))
+        raise ValueError(
+            f"Unknown field(s) for {command.tag}: {unknown}"
+        )
+
+    header = RaceHeader(
+        head=head,
+        type_=race_type,
+        id_=command_id,
+    )
+
+    packet = RacePacket(header, bytes(payload))
+
+    response_format = command.find("ResponseFormat")
+    has_response = (
+        response_format is not None
+        and len(response_format) > 0
+        and race_type != 0x5C
+    )
+
+    return packet, has_response
+
+
+async def command_book_send(
+    r: RACE,
+    path: str,
+    command_name: str,
+    field_args: list[str],
+    outfile: str | None = None,
+) -> None:
+    root = _load_command_book(path)
+    command = root.find(command_name)
+
+    if command is None:
+        raise ValueError(
+            f"Command {command_name!r} was not found in {path}"
+        )
+
+    packet, has_response = _build_command_book_packet(
+        command,
+        field_args,
+    )
+
+    logging.info(
+        "Sending Command Book command %s (ID: 0x%04X)",
+        command_name,
+        packet.header.id,
+    )
+
+    await r.setup()
+
+    if not has_response:
+        await r.send(packet)
+        logging.info("Command sent; no response is defined in the XML.")
+        return
+
+    timeout_ms = command.get("timeout")
+
+    try:
+        if timeout_ms is not None:
+            timeout_seconds = int(timeout_ms) / 1000.0
+            response = await asyncio.wait_for(
+                r.send_sync(packet),
+                timeout=timeout_seconds,
+            )
+        else:
+            response = await r.send_sync(packet)
+
+
+    except asyncio.TimeoutError as exc:
+        raise TimeoutError(
+            f"Timed out waiting for {command_name} response"
+        ) from exc
+
+    logging.info("Received response for %s", command_name)
+
+    if outfile:
+        with open(outfile, "wb") as f:
+            f.write(response)
+    else:
+        hexdump(response)
+
+    decoded = decode_command_book_response(
+        path,
+        command_name,
+        response,
+    )
+
+    for name, value in decoded.items():
+        if isinstance(value, bytes):
+            logging.info("  %-24s %s", name, value.hex(" "))
+        else:
+            logging.info("  %-24s %s", name, value)
+            
+
+
+
+def _decode_command_book_field(
+    field: ET.Element,
+    data: bytes,
+    offset: int,
+    endian: str,
+) -> tuple[object, int]:
+    """Decode one ResponseFormat field and return (value, new_offset)."""
+
+    field_type = field.get("type")
+    name = field.tag
+
+    formats = {
+        "uint8": "B",
+        "uint16": "H",
+        "uint32": "I",
+        "int16": "h",
+        "int32": "i",
+    }
+
+    if field_type in formats:
+        fmt = endian + formats[field_type]
+        size = struct.calcsize(fmt)
+
+        if offset + size > len(data):
+            raise ValueError(
+                f"Response too short while decoding {name}: "
+                f"need {size} bytes, have {len(data) - offset}"
+            )
+
+        value = struct.unpack_from(fmt, data, offset)[0]
+        return value, offset + size
+
+    if field_type == "uint8_array":
+        array_length = field.get("array_length", "*")
+
+        if array_length == "*":
+            size = len(data) - offset
+        else:
+            size = int(array_length, 0)
+
+        if offset + size > len(data):
+            raise ValueError(
+                f"Response too short while decoding {name}: "
+                f"need {size} bytes, have {len(data) - offset}"
+            )
+
+        value = data[offset:offset + size]
+        return value, offset + size
+
+    raise ValueError(
+        f"Unsupported ResponseFormat field type {field_type!r} "
+        f"for field {name!r}"
+    )
+
+
+def decode_command_book_response(
+    xml_path: str,
+    command_name: str,
+    response: bytes,
+) -> dict:
+    """
+    Decode a response using the command's XML ResponseFormat.
+
+    Returns a dictionary containing the decoded response fields.
+    """
+
+    try:
+        root = ET.parse(xml_path).getroot()
+    except (OSError, ET.ParseError) as exc:
+        raise ValueError(f"Unable to read Command Book XML: {exc}") from exc
+
+    command = root.find(command_name)
+    if command is None:
+        raise ValueError(f"Unknown command: {command_name}")
+
+    response_format = command.find("ResponseFormat")
+    if response_format is None:
+        raise ValueError(
+            f"{command_name} has no ResponseFormat"
+        )
+
+    fields = list(response_format)
+
+    if not fields:
+        raise ValueError(
+            f"{command_name} does not define a response"
+        )
+
+    # XML can specify endian on the command, ResponseFormat,
+    # or individual fields. Default to little-endian.
+    command_endian = (
+        response_format.get("endian")
+        or command.get("endian")
+        or "LE"
+    ).upper()
+
+    if command_endian not in ("LE", "BE"):
+        raise ValueError(
+            f"Unsupported endian setting: {command_endian}"
+        )
+
+    endian = "<" if command_endian == "LE" else ">"
+
+    # Determine whether this is a normal RACE packet or a raw response.
+    race_header_fields = {
+        "packet_type",
+        "packet_chan",
+        "race_type",
+        "packet_len",
+        "race_id",
+        "packet_id",
+    }
+
+    has_race_header = any(
+        field.tag in race_header_fields for field in fields
+    )
+
+    decoded = {}
+    offset = 0
+
+    if has_race_header:
+        if len(response) < RaceHeader.SIZE:
+            raise ValueError("Response is too short for a RACE header")
+
+        header = RaceHeader.unpack(response)
+
+        if header.length < 2:
+            raise ValueError(
+                f"Invalid RACE response length: {header.length}"
+            )
+
+        expected_total = RaceHeader.SIZE + header.length-2
+
+        if len(response) < expected_total:
+            raise ValueError(
+                f"Incomplete RACE response: expected {expected_total} "
+                f"bytes, received {len(response)}"
+            )
+
+        if len(response) > expected_total:
+            raise ValueError(
+                f"Received {len(response) - expected_total} "
+                "unexpected trailing bytes"
+            )
+
+        # The two-byte command ID is included in header.length.
+        payload = response[RaceHeader.SIZE + 0:]
+        payload = payload[:header.length - 2]
+
+        header_values = {
+            "packet_type": header.head,
+            "packet_chan": header.head,
+            "race_type": header.type,
+            "packet_len": header.length,
+            "race_id": header.id,
+            "packet_id": header.id,
+        }
+
+        for field in fields:
+            name = field.tag
+
+            if name not in header_values:
+                continue
+
+            actual = header_values[name]
+            expected = field.get("value")
+
+            if expected is not None and expected not in (
+                "__LEN_TO_END__",
+                "__CALC_CRC32__",
+            ):
+                expected_value = int(expected, 0)
+
+                if actual != expected_value:
+                    raise ValueError(
+                        f"Unexpected {name}: "
+                        f"expected 0x{expected_value:X}, "
+                        f"received 0x{actual:X}"
+                    )
+
+            decoded[name] = actual
+
+        data = payload
+
+    else:
+        # Non-RACE response, e.g. BROM_HANDSHAKE.
+        data = response
+
+    for field in fields:
+        name = field.tag
+
+        if name in race_header_fields:
+            continue
+
+        field_endian = field.get("endian", command_endian).upper()
+        if field_endian not in ("LE", "BE"):
+            raise ValueError(
+                f"Unsupported endian setting for {name}: {field_endian}"
+            )
+
+        field_prefix = "<" if field_endian == "LE" else ">"
+
+        value, offset = _decode_command_book_field(
+            field,
+            data,
+            offset,
+            field_prefix,
+        )
+
+        decoded[name] = value
+
+    if offset != len(data):
+        decoded["_remaining"] = data[offset:]
+
+    return decoded
+
+
+
+def _build_packet(args: argparse.Namespace) -> RacePacket:
+    command_id = args.id
+    packet_class = PACKET_COMMANDS[command_id]
+
+    if command_id == "RACE_NVKEY_READFULLKEY":
+        return packet_class(args.nv_id, args.length)
+    if command_id == "RACE_NVKEY_WRITEFULLKEY":
+        return packet_class(args.nv_id, args.nv_value)
+    if command_id == "RACE_AT_COMMAND":
+        return packet_class(args.at_command)
+    if command_id == "ANC_ON":
+        return packet_class(args.filter_index, args.anc_mode, args.sync_mode)
+    if command_id == "ANC_OFF":
+        return packet_class(args.sync_mode)
+    if command_id in ("ANC_SET_GAIN", "ANC_WRITE_GAIN"):
+        return packet_class(
+            args.gain_ff_l, args.gain_fb_l, args.gain_ff_r, args.gain_fb_r
+        )
+    return packet_class()
 
 
 class VulnerabilityStatus(Enum):
@@ -446,14 +1150,38 @@ async def command_raw(r: RACE, id: int, outfile: str):
         hexdump(res)
 
 
-async def command_packet(r: RACE, command_id: str, outfile: str):
-    packet = PACKET_COMMANDS[command_id]()
+async def command_packet(r: RACE, args: argparse.Namespace):
+    command_id = args.id
+    packet = _build_packet(args)
     logging.info(f"Sending {command_id} request")
     await r.setup()
+
+    if command_id in ("BT_3_0_DUT", "BT_4_0_DTM"):
+        await r.send(RFTestStandby())
+        await r.send(packet)
+        logging.info(
+            "Sent RF-test standby and mode commands; no response is defined for these commands."
+        )
+        return
+
+    if command_id == "RACE_AT_COMMAND":
+        await r.send(packet)
+        logging.info("Sent AT command; no response is defined for this command.")
+        return
+
     response = await r.send_sync(packet)
 
-    if outfile:
-        with open(outfile, "wb") as f:
+    if command_id == "RACE_SYSTEM_PMUOFF_MODE":
+        power_off_response = PowerOffResponse.unpack(response)
+        if power_off_response.return_code == 0:
+            logging.info("Power-off command succeeded")
+        else:
+            logging.warning(
+                f"Power-off command failed with status {power_off_response.return_code:#04x}"
+            )
+
+    if args.outfile:
+        with open(args.outfile, "wb") as f:
             f.write(response)
     else:
         hexdump(response)
