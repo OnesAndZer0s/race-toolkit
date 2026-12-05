@@ -60,7 +60,7 @@ class FOTAUpdater:
                 )
                 self.fota_partition_addr = packet.start_addr
                 self.fota_partition_length = packet.length
-            elif race_header.id == RaceId.RACE_FOTA_START_TRANSCATION:
+            elif race_header.id == RaceId.RACE_FOTA_START_TRANSACTION:
                 packet = FotaStartTransactionResponse.unpack(data)
                 logging.debug(
                     f"Received FOTA Start Transaction response. Status: {packet.return_code}"

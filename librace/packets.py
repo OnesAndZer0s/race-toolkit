@@ -294,7 +294,7 @@ class FotaStartTransaction(RacePacket):
         race_header = RaceHeader(
             head=0x15,
             type_=RaceType.CMD_EXPECTS_RESPONSE,
-            id_=RaceId.RACE_FOTA_START_TRANSCATION,
+            id_=RaceId.RACE_FOTA_START_TRANSACTION,
         )
         payload = b""
         super().__init__(race_header, payload)
